@@ -1,6 +1,6 @@
 # RealmAtlas — Interactive 3D Astral & Non-Ordinary Realm Cartography
 
-**Chelsea Ramirez — Creator & Lead Developer**
+**Chelsea Ramirez — Founder & Lead Developer, Nocturne Interactive**
 
 **Live demo:** https://chelsramirez.github.io/realm-atlas/
 
@@ -26,6 +26,11 @@ The whole experience runs in the browser on a single HTML canvas with a hand-wri
 - **Orbit, pan, and zoom** with mouse or touch (drag to rotate, scroll or pinch to zoom).
 - **Film Mode** — hides all controls for clean mobile or desktop screen-recorded tours, while the creator mark stays visible.
 - **Mobile-first layout** — on narrow screens the Layers and Info panels open as bottom sheets that start closed, keeping the 3D scene in view.
+- **Clickable info cards** — tap any 3D landmark pin (or its label), tap a layer name or its **Info** button in the Layers drawer, or tap **Tap for full details ▸** on the landmark pill. Each card covers *What People Report*, *Visual & Sensory Motifs*, *Research & Cartography References*, and *Dream & Astral Overlap + Depth Zone*, with **← Prev / Next →** guided-tour buttons that glide the camera from stop to stop.
+- **Dream pins (`✦ Dreams`)** — log your own dream or sighting (title, layer, note, date, motif tags). It appears as a glowing gold diamond pin on the 3D map and is saved in your browser (`localStorage`). A sample pin is included and can be edited or deleted.
+- **Birth-chart resonance (`◎ Resonance`)** — enter a birth date, optional time, and a city preset to see which layers symbolically echo your Moon, Neptune, Uranus, Pluto, and Node themes in both Tropical and Sidereal (Lahiri) zodiacs, calculated in the browser. For reflection only, never a prediction.
+- **Submit Sighting** — opens a pre-filled GitHub Issue so visitors can contribute sightings to the community map.
+- **Share View** — copies a link such as `#landmark=hyperbolic-dome` or `#layer=waitingRoom`; opening that link focuses the same spot.
 
 ## Research references
 

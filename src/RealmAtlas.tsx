@@ -8,6 +8,8 @@ import {
   type PointerEvent,
   type ChangeEvent,
 } from "react";
+import { LANDMARK_DETAILS, LAYER_DETAILS, type InfoDetail } from "./loreDetails";
+import { PLACE_PRESETS, scoreResonance, formatSign, type ResonanceResult } from "./resonance";
 
 // Standalone stand-in for the canvas host theme: system font stacks only.
 const theme = {
@@ -80,6 +82,80 @@ interface ScreenPin {
   radius: number;
   color: string;
   title: string;
+  kind: "landmark" | "dream";
+  labelBox: { x: number; y: number; w: number; h: number } | null;
+}
+
+interface DreamEntry {
+  id: string;
+  title: string;
+  layerId: LayerId;
+  note: string;
+  date: string;
+  motifs: string[];
+  sample?: boolean;
+}
+
+type InfoKind = "landmark" | "layer";
+
+const DREAMS_KEY = "realmatlas-dreams-v1";
+const REPO_ISSUES_URL = "https://github.com/chelsramirez/realm-atlas/issues/new";
+const TAP_DRAG_THRESHOLD = 14; // px of finger travel still counted as a tap
+const PIN_HIT_RADIUS = 32; // px generous touch target around each projected pin
+
+const SAMPLE_DREAM: DreamEntry = {
+  id: "sample-lantern-library",
+  title: "The Lantern Library by the Sea",
+  layerId: "waitingRoom",
+  note: "Sample pin: a quiet glass library on a pier at night, shelves of glowing lanterns, and a staircase that kept leading upward. Edit or delete this to log your own.",
+  date: "2026-12-21",
+  motifs: ["Lanterns", "Library", "Ocean", "Staircase"],
+  sample: true,
+};
+
+function loadDreams(): DreamEntry[] {
+  try {
+    const raw = window.localStorage.getItem(DREAMS_KEY);
+    if (raw === null) return [SAMPLE_DREAM];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [SAMPLE_DREAM];
+    return parsed.filter(
+      (d): d is DreamEntry =>
+        !!d && typeof d === "object" && typeof (d as DreamEntry).id === "string" && typeof (d as DreamEntry).title === "string"
+    );
+  } catch {
+    return [SAMPLE_DREAM];
+  }
+}
+
+function saveDreams(dreams: DreamEntry[]): void {
+  try {
+    window.localStorage.setItem(DREAMS_KEY, JSON.stringify(dreams));
+  } catch {
+    // Storage unavailable (private mode) — pins still work for this session.
+  }
+}
+
+function sightingIssueUrl(subject: string, layerLabel: string): string {
+  const title = "Sighting: " + subject;
+  const body = [
+    "### Sighting report",
+    "",
+    "**Landmark / layer:** " + subject + (layerLabel && layerLabel !== subject ? " (" + layerLabel + ")" : ""),
+    "**Date of experience (optional):** ",
+    "**Type:** dream / lucid dream / astral or out-of-body / hypnagogic / other",
+    "",
+    "**What did you see?**",
+    "(Describe the place, shapes, colors, light, and movement.)",
+    "",
+    "**Visual & sensory motifs:** ",
+    "",
+    "**Anything similar to an existing RealmAtlas landmark?** ",
+    "",
+    "---",
+    "_Shared for creative cartography & community research. Please leave out personal contact details._",
+  ].join("\n");
+  return REPO_ISSUES_URL + "?title=" + encodeURIComponent(title) + "&body=" + encodeURIComponent(body) + "&labels=" + encodeURIComponent("sighting");
 }
 
 interface StarParticle {
@@ -373,6 +449,27 @@ export default function RealmAtlas() {
   const [pulseCount, setPulseCount] = useState<number>(0);
   const [cordTraceCount, setCordTraceCount] = useState<number>(0);
 
+  const [dreamsOpen, setDreamsOpen] = useState<boolean>(false);
+  const [resonanceOpen, setResonanceOpen] = useState<boolean>(false);
+  const [infoKind, setInfoKind] = useState<InfoKind>("landmark");
+  const [selectedLayerId, setSelectedLayerId] = useState<LayerId>("dome");
+  const [selectedDreamId, setSelectedDreamId] = useState<string | null>(null);
+  const [dreams, setDreams] = useState<DreamEntry[]>(() => loadDreams());
+  const [editingDreamId, setEditingDreamId] = useState<string | null>(null);
+  const [dreamFormOpen, setDreamFormOpen] = useState<boolean>(false);
+  const [formTitle, setFormTitle] = useState<string>("");
+  const [formLayer, setFormLayer] = useState<LayerId>("waitingRoom");
+  const [formNote, setFormNote] = useState<string>("");
+  const [formDate, setFormDate] = useState<string>("");
+  const [formMotifs, setFormMotifs] = useState<string>("");
+  const [shareStatus, setShareStatus] = useState<string>("");
+
+  const [birthDate, setBirthDate] = useState<string>("");
+  const [birthTime, setBirthTime] = useState<string>("");
+  const [placeId, setPlaceId] = useState<string>("london");
+  const [utcOffset, setUtcOffset] = useState<string>("0");
+  const [resonance, setResonance] = useState<ResonanceResult | null>(null);
+
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
@@ -406,6 +503,8 @@ export default function RealmAtlas() {
     lastX: 0,
     lastY: 0,
     dragMoved: false,
+    startX: 0,
+    startY: 0,
   });
 
   const simRef = useRef({
@@ -433,6 +532,9 @@ export default function RealmAtlas() {
     autoRotate: true,
     selectedLoreId: "hyperbolic-dome",
     hoveredPinId: null as string | null,
+    dreams: [] as DreamEntry[],
+    selectedDreamId: null as string | null,
+    resonanceLayers: [] as string[],
   });
 
   const screenPinsRef = useRef<ScreenPin[]>([]);
@@ -531,14 +633,131 @@ export default function RealmAtlas() {
     setVisibleLayers((prev) => ({ ...prev, [id]: !prev[id] }));
   }, []);
 
-  const selectLayerLore = useCallback((meta: LayerMeta) => {
-    setSelectedLoreId(meta.defaultLoreId);
-    setPinPill(true);
-    const entry = LORE_ENTRIES.find((e) => e.id === meta.defaultLoreId);
-    if (entry && simRef.current.cameraMode !== "ascend") {
-      camRef.current.goalTargetY = clamp(entry.focusY * 0.45, -80, 110);
-    }
+  const closeDrawers = useCallback(() => {
+    setLeftOpen(false);
+    setRightOpen(false);
+    setDreamsOpen(false);
+    setResonanceOpen(false);
   }, []);
+
+  const flyToFocus = useCallback((focusY: number) => {
+    if (simRef.current.cameraMode === "ascend") {
+      setCameraMode("whole");
+      camRef.current.goalDistance = CAMERA_PRESETS.whole.distance;
+      camRef.current.goalPitch = CAMERA_PRESETS.whole.pitch;
+      camRef.current.goalCutaway = 0;
+    }
+    camRef.current.goalTargetY = clamp(focusY * 0.45, -80, 110);
+  }, []);
+
+  // Open a landmark's full info card and glide the camera to it
+  const openLandmarkInfo = useCallback((id: string) => {
+    const entry = LORE_ENTRIES.find((e) => e.id === id);
+    if (!entry) return;
+    setSelectedLoreId(id);
+    setSelectedLayerId(entry.layerId);
+    setInfoKind("landmark");
+    setSelectedDreamId(null);
+    setVisibleLayers((prev) => (prev[entry.layerId] ? prev : { ...prev, [entry.layerId]: true }));
+    flyToFocus(entry.focusY);
+    setLeftOpen(false);
+    setDreamsOpen(false);
+    setResonanceOpen(false);
+    setRightOpen(true);
+    setPinPill(false);
+  }, [flyToFocus]);
+
+  // Open a layer's full description card and glide the camera to that layer
+  const openLayerInfo = useCallback((layerId: LayerId) => {
+    const meta = LAYERS.find((l) => l.id === layerId);
+    if (!meta) return;
+    const entry = LORE_ENTRIES.find((e) => e.id === meta.defaultLoreId);
+    setSelectedLayerId(layerId);
+    setSelectedLoreId(meta.defaultLoreId);
+    setInfoKind("layer");
+    setSelectedDreamId(null);
+    setVisibleLayers((prev) => (prev[layerId] ? prev : { ...prev, [layerId]: true }));
+    if (entry) flyToFocus(entry.focusY);
+    setLeftOpen(false);
+    setDreamsOpen(false);
+    setResonanceOpen(false);
+    setRightOpen(true);
+    setPinPill(false);
+  }, [flyToFocus]);
+
+  const openDream = useCallback((dream: DreamEntry) => {
+    const meta = LAYERS.find((l) => l.id === dream.layerId);
+    const entry = meta ? LORE_ENTRIES.find((e) => e.id === meta.defaultLoreId) : undefined;
+    setSelectedDreamId(dream.id);
+    if (entry) flyToFocus(entry.focusY);
+    setVisibleLayers((prev) => (prev[dream.layerId] ? prev : { ...prev, [dream.layerId]: true }));
+  }, [flyToFocus]);
+
+  const selectLayerLore = useCallback((meta: LayerMeta) => {
+    openLayerInfo(meta.id);
+  }, [openLayerInfo]);
+
+  // Persist personal dream pins locally
+  useEffect(() => {
+    saveDreams(dreams);
+    simRef.current.dreams = dreams;
+  }, [dreams]);
+
+  useEffect(() => {
+    simRef.current.selectedDreamId = selectedDreamId;
+  }, [selectedDreamId]);
+
+  useEffect(() => {
+    simRef.current.resonanceLayers = resonance ? resonance.layers.slice(0, 3).map((l) => l.layerId) : [];
+  }, [resonance]);
+
+  // Deep links: #landmark=<id> or #layer=<id> focuses that spot (panels stay closed)
+  useEffect(() => {
+    const applyHash = (): void => {
+      const hash = window.location.hash.replace(/^#/, "");
+      if (!hash) return;
+      const params = new URLSearchParams(hash);
+      const landmark = params.get("landmark");
+      const layer = params.get("layer");
+      if (landmark) {
+        const entry = LORE_ENTRIES.find((e) => e.id === landmark);
+        if (!entry) return;
+        setSelectedLoreId(entry.id);
+        setSelectedLayerId(entry.layerId);
+        setInfoKind("landmark");
+        flyToFocus(entry.focusY);
+        setPinPill(true);
+      } else if (layer) {
+        const meta = LAYERS.find((l) => l.id === layer);
+        if (!meta) return;
+        const entry = LORE_ENTRIES.find((e) => e.id === meta.defaultLoreId);
+        setSelectedLayerId(meta.id);
+        setSelectedLoreId(meta.defaultLoreId);
+        setInfoKind("layer");
+        if (entry) flyToFocus(entry.focusY);
+        setPinPill(true);
+      }
+    };
+    applyHash();
+    window.addEventListener("hashchange", applyHash);
+    return () => window.removeEventListener("hashchange", applyHash);
+  }, [flyToFocus]);
+
+  const shareView = useCallback(() => {
+    const hash = infoKind === "layer" ? "#layer=" + selectedLayerId : "#landmark=" + selectedLoreId;
+    const url = window.location.origin + window.location.pathname + hash;
+    const done = (): void => {
+      setShareStatus("Link copied");
+      window.setTimeout(() => setShareStatus(""), 2200);
+    };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(url).then(done, () => {
+        window.prompt("Copy this link:", url);
+      });
+    } else {
+      window.prompt("Copy this link:", url);
+    }
+  }, [infoKind, selectedLayerId, selectedLoreId]);
 
   const triggerBreakthroughPulse = useCallback(() => {
     simRef.current.breakthroughPulse = 0.001;
@@ -577,13 +796,35 @@ export default function RealmAtlas() {
   }, []);
 
   // Pointer orbit & pin picking
+  // Pointer orbit & pin picking
   const handlePointerDown = useCallback((e: PointerEvent<HTMLCanvasElement>) => {
     e.currentTarget.setPointerCapture(e.pointerId);
     camRef.current.userDragging = true;
     camRef.current.lastX = e.clientX;
     camRef.current.lastY = e.clientY;
+    camRef.current.startX = e.clientX;
+    camRef.current.startY = e.clientY;
     camRef.current.dragMoved = false;
   }, []);
+
+  const findPinAt = (mx: number, my: number): ScreenPin | null => {
+    const pins = screenPinsRef.current;
+    let best: ScreenPin | null = null;
+    let bestDist = PIN_HIT_RADIUS;
+    for (let i = 0; i < pins.length; i++) {
+      const p = pins[i];
+      let dist = Math.hypot(mx - p.x, my - p.y);
+      const lb = p.labelBox;
+      if (lb && mx >= lb.x - 4 && mx <= lb.x + lb.w + 4 && my >= lb.y - 4 && my <= lb.y + lb.h + 4) {
+        dist = Math.min(dist, 6); // tapping a pin's label counts as tapping the pin
+      }
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = p;
+      }
+    }
+    return best;
+  };
 
   const handlePointerMove = useCallback((e: PointerEvent<HTMLCanvasElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
@@ -591,30 +832,24 @@ export default function RealmAtlas() {
     const my = e.clientY - rect.top;
 
     if (camRef.current.userDragging) {
-      const dx = e.clientX - camRef.current.lastX;
-      const dy = e.clientY - camRef.current.lastY;
-      if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+      const travel = Math.hypot(e.clientX - camRef.current.startX, e.clientY - camRef.current.startY);
+      if (travel > TAP_DRAG_THRESHOLD) {
         camRef.current.dragMoved = true;
       }
+      const dx = e.clientX - camRef.current.lastX;
+      const dy = e.clientY - camRef.current.lastY;
       camRef.current.lastX = e.clientX;
       camRef.current.lastY = e.clientY;
-      camRef.current.goalYaw -= dx * 0.0065;
-      camRef.current.goalPitch = clamp(camRef.current.goalPitch + dy * 0.0055, -0.75, 1.48);
+      if (camRef.current.dragMoved) {
+        camRef.current.goalYaw -= dx * 0.0065;
+        camRef.current.goalPitch = clamp(camRef.current.goalPitch + dy * 0.0055, -0.75, 1.48);
+      }
       return;
     }
 
     // Hover hit test against projected pins
-    const pins = screenPinsRef.current;
-    let bestId: string | null = null;
-    let bestDist = 22;
-    for (let i = 0; i < pins.length; i++) {
-      const p = pins[i];
-      const dist = Math.hypot(mx - p.x, my - p.y);
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestId = p.id;
-      }
-    }
+    const hit = findPinAt(mx, my);
+    const bestId = hit ? hit.id : null;
     setHoveredPinId((prev) => (prev === bestId ? prev : bestId));
   }, []);
 
@@ -622,34 +857,41 @@ export default function RealmAtlas() {
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
-    const wasDrag = camRef.current.dragMoved;
+    const travel = Math.hypot(e.clientX - camRef.current.startX, e.clientY - camRef.current.startY);
+    const wasDrag = camRef.current.dragMoved && travel > TAP_DRAG_THRESHOLD;
     camRef.current.userDragging = false;
+    camRef.current.dragMoved = false;
 
     if (!wasDrag) {
       const rect = e.currentTarget.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
-      const pins = screenPinsRef.current;
-      let bestId: string | null = null;
-      let bestDist = 24;
-      for (let i = 0; i < pins.length; i++) {
-        const p = pins[i];
-        const dist = Math.hypot(mx - p.x, my - p.y);
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestId = p.id;
-        }
-      }
-      if (bestId) {
-        setSelectedLoreId(bestId);
-        setPinPill(true);
-        const found = LORE_ENTRIES.find((item) => item.id === bestId);
-        if (found) {
-          camRef.current.goalTargetY = clamp(found.focusY * 0.45, -75, 105);
+      const hit = findPinAt(mx, my);
+      if (hit) {
+        if (hit.kind === "dream") {
+          const dream = dreams.find((d) => d.id === hit.id.replace("dream:", ""));
+          if (dream) {
+            setSelectedDreamId(dream.id);
+            closeDrawers();
+            setDreamsOpen(true);
+            setPinPill(false);
+            openDream(dream);
+          }
+        } else {
+          // Tap selects the landmark and shows the compact pill; the pill opens full details
+          setSelectedLoreId(hit.id);
+          setInfoKind("landmark");
+          setSelectedDreamId(null);
+          setPinPill(true);
+          const found = LORE_ENTRIES.find((item) => item.id === hit.id);
+          if (found) {
+            setSelectedLayerId(found.layerId);
+            flyToFocus(found.focusY);
+          }
         }
       }
     }
-  }, []);
+  }, [dreams, closeDrawers, openDream, flyToFocus]);
 
   // Main 60fps 3D render loop
   useEffect(() => {
@@ -1385,6 +1627,8 @@ export default function RealmAtlas() {
           radius,
           color: entry.accentColor,
           title: entry.title,
+          kind: "landmark",
+          labelBox: null,
         });
 
         if (sim.showLabels || isSelected || isHovered) {
@@ -1417,6 +1661,7 @@ export default function RealmAtlas() {
           ctx.lineWidth = 1;
           ctx.beginPath();
           ctx.roundRect(lx - 6, ly - 12, textW + 12, 18, 5);
+          nextPins[nextPins.length - 1].labelBox = { x: lx - 6, y: ly - 12, w: textW + 12, h: 18 };
           ctx.fill();
           ctx.stroke();
 
@@ -1425,6 +1670,85 @@ export default function RealmAtlas() {
           ctx.restore();
         }
       }
+      // 13. Personal dream & "places visited" pins — glowing diamonds
+      const dreamList = sim.dreams;
+      const layerCounts: Record<string, number> = {};
+      for (let i = 0; i < dreamList.length; i++) {
+        const dream = dreamList[i];
+        if (!sim.visibleLayers[dream.layerId]) continue;
+        const meta = LAYERS.find((l) => l.id === dream.layerId);
+        const anchor = meta ? LORE_ENTRIES.find((e) => e.id === meta.defaultLoreId) : undefined;
+        if (!anchor) continue;
+        const slot = layerCounts[dream.layerId] || 0;
+        layerCounts[dream.layerId] = slot + 1;
+        const ang = 2.3 + slot * 1.35;
+        const spread = 46 + slot * 10;
+        const pr = project(
+          anchor.pinPos.x + Math.cos(ang) * spread,
+          anchor.pinPos.y + 16 + (slot % 2) * 12,
+          anchor.pinPos.z + Math.sin(ang) * spread
+        );
+        if (!pr.visible) continue;
+        const isSel = sim.selectedDreamId === dream.id;
+        const isHov = sim.hoveredPinId === "dream:" + dream.id;
+        const r = isSel ? 9 : isHov ? 8 : 6.5;
+        const pulse = 0.5 + 0.5 * Math.sin(sim.time * 3 + i);
+
+        ctx.save();
+        // soft glow
+        const glow = ctx.createRadialGradient(pr.x, pr.y, 1, pr.x, pr.y, r * 4);
+        glow.addColorStop(0, "rgba(251, 191, 36, " + (0.55 + pulse * 0.25).toFixed(3) + ")");
+        glow.addColorStop(1, "rgba(251, 191, 36, 0)");
+        ctx.fillStyle = glow;
+        ctx.beginPath();
+        ctx.arc(pr.x, pr.y, r * 4, 0, Math.PI * 2);
+        ctx.fill();
+        // diamond
+        ctx.beginPath();
+        ctx.moveTo(pr.x, pr.y - r);
+        ctx.lineTo(pr.x + r * 0.78, pr.y);
+        ctx.lineTo(pr.x, pr.y + r);
+        ctx.lineTo(pr.x - r * 0.78, pr.y);
+        ctx.closePath();
+        ctx.fillStyle = "#FDE68A";
+        ctx.fill();
+        ctx.lineWidth = isSel ? 2.2 : 1.4;
+        ctx.strokeStyle = isSel ? "#FFFFFF" : "#F59E0B";
+        ctx.stroke();
+
+        let labelBox: { x: number; y: number; w: number; h: number } | null = null;
+        if (sim.showLabels || isSel || isHov) {
+          ctx.font = (isSel || isHov ? "600 11px " : "500 10px ") + theme.font.family;
+          const label = "✦ " + dream.title;
+          const textW = ctx.measureText(label).width;
+          const lx = pr.x + r + 8;
+          const ly = pr.y + 3.5;
+          ctx.fillStyle = "rgba(40, 26, 6, 0.82)";
+          ctx.strokeStyle = "rgba(251, 191, 36, " + (isSel ? 0.95 : 0.55) + ")";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.roundRect(lx - 6, ly - 12, textW + 12, 18, 5);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = "#FEF3C7";
+          ctx.fillText(label, lx, ly);
+          labelBox = { x: lx - 6, y: ly - 12, w: textW + 12, h: 18 };
+        }
+        ctx.restore();
+
+        nextPins.push({
+          id: "dream:" + dream.id,
+          x: pr.x,
+          y: pr.y,
+          z: pr.z,
+          radius: r,
+          color: "#FBBF24",
+          title: dream.title,
+          kind: "dream",
+          labelBox,
+        });
+      }
+
       screenPinsRef.current = nextPins;
 
       ctx.restore();
@@ -1439,10 +1763,152 @@ export default function RealmAtlas() {
   }, [stars, theme.font.family]);
 
   // Shared HUD styles (translucent obsidian glass over cosmic 3D viewport)
+  const selectedLayerMeta = LAYERS.find((l) => l.id === selectedLayerId) || LAYERS[4];
+  const activeDetail: InfoDetail | undefined =
+    infoKind === "layer" ? LAYER_DETAILS[selectedLayerId] : LANDMARK_DETAILS[selectedLoreId];
+  const tourIndex =
+    infoKind === "layer"
+      ? Math.max(0, LAYERS.findIndex((l) => l.id === selectedLayerId))
+      : Math.max(0, LORE_ENTRIES.findIndex((e) => e.id === selectedLoreId));
+  const tourTotal = infoKind === "layer" ? LAYERS.length : LORE_ENTRIES.length;
+  const stepTour = (dir: number): void => {
+    if (infoKind === "layer") {
+      const next = (tourIndex + dir + LAYERS.length) % LAYERS.length;
+      openLayerInfo(LAYERS[next].id);
+    } else {
+      const next = (tourIndex + dir + LORE_ENTRIES.length) % LORE_ENTRIES.length;
+      openLandmarkInfo(LORE_ENTRIES[next].id);
+    }
+  };
+  const resonanceRank = (layerId: string): number =>
+    resonance ? resonance.layers.findIndex((l) => l.layerId === layerId) : -1;
+  const selectedDream = selectedDreamId ? dreams.find((d) => d.id === selectedDreamId) || null : null;
+  const sightingSubject =
+    infoKind === "layer" ? selectedLayerMeta.label : selectedLore.title;
+  const sightingLayerLabel =
+    (LAYERS.find((l) => l.id === (infoKind === "layer" ? selectedLayerId : selectedLore.layerId)) || LAYERS[0]).label;
+
+  const resetDreamForm = (): void => {
+    setEditingDreamId(null);
+    setFormTitle("");
+    setFormLayer("waitingRoom");
+    setFormNote("");
+    setFormDate("");
+    setFormMotifs("");
+  };
+
+  const startEditDream = (d: DreamEntry): void => {
+    setEditingDreamId(d.id);
+    setFormTitle(d.title);
+    setFormLayer(d.layerId);
+    setFormNote(d.note);
+    setFormDate(d.date);
+    setFormMotifs(d.motifs.join(", "));
+    setDreamFormOpen(true);
+  };
+
+  const submitDreamForm = (): void => {
+    const title = formTitle.trim();
+    if (!title) return;
+    const motifs = formMotifs
+      .split(",")
+      .map((m) => m.trim())
+      .filter((m) => m.length > 0)
+      .slice(0, 8);
+    if (editingDreamId) {
+      setDreams((prev) =>
+        prev.map((d) =>
+          d.id === editingDreamId
+            ? { ...d, title, layerId: formLayer, note: formNote.trim(), date: formDate, motifs, sample: false }
+            : d
+        )
+      );
+      setSelectedDreamId(editingDreamId);
+    } else {
+      const entry: DreamEntry = {
+        id: "dream-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1e4).toString(36),
+        title,
+        layerId: formLayer,
+        note: formNote.trim(),
+        date: formDate,
+        motifs,
+      };
+      setDreams((prev) => [...prev, entry]);
+      setSelectedDreamId(entry.id);
+    }
+    resetDreamForm();
+    setDreamFormOpen(false);
+  };
+
+  const deleteDream = (id: string): void => {
+    setDreams((prev) => prev.filter((d) => d.id !== id));
+    if (selectedDreamId === id) setSelectedDreamId(null);
+    if (editingDreamId === id) {
+      resetDreamForm();
+      setDreamFormOpen(false);
+    }
+  };
+
+  const runResonance = (): void => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(birthDate);
+    if (!m) return;
+    const place = PLACE_PRESETS.find((pp) => pp.id === placeId) || PLACE_PRESETS[0];
+    let hour: number | null = null;
+    let minute = 0;
+    const tm = /^(\d{1,2}):(\d{2})$/.exec(birthTime);
+    if (tm) {
+      hour = Number(tm[1]);
+      minute = Number(tm[2]);
+    }
+    const off = Number(utcOffset);
+    setResonance(
+      scoreResonance({
+        year: Number(m[1]),
+        month: Number(m[2]),
+        day: Number(m[3]),
+        hour,
+        minute,
+        utcOffset: Number.isFinite(off) ? off : place.utcOffset,
+        latitude: place.latitude,
+        longitude: place.longitude,
+      })
+    );
+  };
+
   const panelBg = "rgba(7, 10, 24, 0.78)";
   const panelBorder = "1px solid rgba(148, 163, 184, 0.22)";
   const textMain = "#F8FAFC";
   const textMuted = "rgba(203, 213, 225, 0.74)";
+
+  const inputStyle: CSSProperties = {
+    width: "100%",
+    border: "1px solid rgba(148, 163, 184, 0.3)",
+    background: "rgba(7, 10, 24, 0.85)",
+    color: "#F8FAFC",
+    borderRadius: 8,
+    padding: "7px 9px",
+    fontSize: 12.5,
+    outline: "none",
+    colorScheme: "dark",
+  };
+  const labelStyle: CSSProperties = {
+    display: "flex",
+    flexDirection: "column",
+    gap: 3,
+    fontSize: 10.8,
+    fontWeight: 600,
+    color: textMuted,
+  };
+  const smallBtn: CSSProperties = {
+    border: "1px solid rgba(148, 163, 184, 0.3)",
+    background: "rgba(15, 23, 42, 0.6)",
+    color: textMuted,
+    borderRadius: 999,
+    padding: "4px 10px",
+    fontSize: 11,
+    fontWeight: 600,
+    cursor: "pointer",
+  };
 
   const glassStyle: CSSProperties = {
     background: panelBg,
@@ -1524,8 +1990,9 @@ export default function RealmAtlas() {
           <button
             type="button"
             onClick={() => {
-              setLeftOpen((o) => !o);
-              if (narrow) setRightOpen(false);
+              const next = !leftOpen;
+              closeDrawers();
+              setLeftOpen(next);
               setPinPill(false);
             }}
             aria-label="Layers"
@@ -1574,7 +2041,7 @@ export default function RealmAtlas() {
                   color: "#FDE68A",
                 }}
               >
-                Astral &amp; DMT Realm
+                RealmAtlas
               </span>
             )}
             {(Object.keys(CAMERA_PRESETS) as CameraMode[]).map((mode) => {
@@ -1606,8 +2073,62 @@ export default function RealmAtlas() {
           <button
             type="button"
             onClick={() => {
+              const next = !dreamsOpen;
+              closeDrawers();
+              setDreamsOpen(next);
+              setPinPill(false);
+            }}
+            aria-label="Dreams"
+            style={{
+              ...glassStyle,
+              pointerEvents: "auto",
+              flexShrink: 0,
+              borderRadius: 999,
+              padding: narrow ? "6px 9px" : "6px 11px",
+              fontSize: 12,
+              fontWeight: 700,
+              cursor: "pointer",
+              border: dreamsOpen ? "1px solid rgba(251, 191, 36, 0.75)" : panelBorder,
+              background: dreamsOpen ? "rgba(180, 120, 10, 0.45)" : panelBg,
+              color: "#FEF3C7",
+            }}
+          >
+            {narrow ? "✦" : "✦ Dreams"}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              const next = !resonanceOpen;
+              closeDrawers();
+              setResonanceOpen(next);
+              setPinPill(false);
+            }}
+            aria-label="Resonance"
+            style={{
+              ...glassStyle,
+              pointerEvents: "auto",
+              flexShrink: 0,
+              borderRadius: 999,
+              padding: narrow ? "6px 9px" : "6px 11px",
+              fontSize: 12,
+              fontWeight: 700,
+              cursor: "pointer",
+              border: resonanceOpen ? "1px solid rgba(52, 211, 153, 0.75)" : panelBorder,
+              background: resonanceOpen ? "rgba(6, 95, 70, 0.5)" : panelBg,
+              color: "#D1FAE5",
+            }}
+          >
+            {narrow ? "◎" : "◎ Resonance"}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
               setRightOpen((o) => !o);
-              if (narrow) setLeftOpen(false);
+              setLeftOpen(false);
+              setDreamsOpen(false);
+              setResonanceOpen(false);
               setPinPill(false);
             }}
             aria-label="Info"
@@ -1635,7 +2156,7 @@ export default function RealmAtlas() {
           style={{
             position: "absolute",
             ...(narrow
-              ? { left: 8, right: 8, bottom: 50, maxHeight: "38vh" }
+              ? { left: 8, right: 8, bottom: 50, maxHeight: "48vh" }
               : { top: 50, left: 10, width: 240, maxHeight: "calc(100% - 112px)" }),
             display: "flex",
             flexDirection: "column",
@@ -1729,24 +2250,51 @@ export default function RealmAtlas() {
                     />
                     <span style={{ display: "flex", flexDirection: "column" }}>
                       <span style={{ fontSize: 12, fontWeight: 600, lineHeight: 1.2 }}>{layer.label}</span>
-                      <span style={{ fontSize: 10, color: textMuted, fontFamily: theme.font.mono }}>{layer.shortStage}</span>
+                      <span style={{ fontSize: 10, color: textMuted, fontFamily: theme.font.mono }}>
+                        {layer.shortStage}
+                        {resonanceRank(layer.id) >= 0 && resonanceRank(layer.id) < 3
+                          ? "  · ◎ " + (resonanceRank(layer.id) === 0 ? "Top resonance" : "Resonance #" + (resonanceRank(layer.id) + 1))
+                          : ""}
+                      </span>
                     </span>
                   </button>
                   <button
                     type="button"
+                    onClick={() => openLayerInfo(layer.id)}
+                    aria-label={"Info about " + layer.label}
+                    style={{
+                      border: "1px solid rgba(192, 132, 252, 0.5)",
+                      background: "rgba(139, 92, 246, 0.2)",
+                      color: "#EDE9FE",
+                      borderRadius: 6,
+                      padding: "4px 8px",
+                      fontSize: 10.5,
+                      fontWeight: 700,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Info
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => toggleLayer(layer.id)}
+                    aria-label={(on ? "Hide " : "Show ") + layer.label}
+                    aria-pressed={on}
+                    title={on ? "Visible — tap to hide" : "Hidden — tap to show"}
                     style={{
                       border: "1px solid rgba(148, 163, 184, 0.25)",
                       background: on ? "rgba(56, 189, 248, 0.22)" : "rgba(15, 23, 42, 0.6)",
                       color: on ? "#E0F2FE" : textMuted,
                       borderRadius: 6,
                       padding: "3px 7px",
-                      fontSize: 10.5,
+                      fontSize: 12,
+                      lineHeight: 1.2,
                       fontWeight: 600,
                       cursor: "pointer",
+                      minWidth: 32,
                     }}
                   >
-                    {on ? "ON" : "OFF"}
+                    {on ? "◉" : "○"}
                   </button>
                 </div>
               );
@@ -1823,8 +2371,8 @@ export default function RealmAtlas() {
           style={{
             position: "absolute",
             ...(narrow
-              ? { left: 8, right: 8, bottom: 50, maxHeight: "38vh" }
-              : { top: 50, right: 10, width: 300, maxHeight: "calc(100% - 112px)" }),
+              ? { left: 8, right: 8, bottom: 50, maxHeight: "48vh" }
+              : { top: 50, right: 10, width: 320, maxHeight: "calc(100% - 112px)" }),
             display: "flex",
             flexDirection: "column",
             ...glassStyle,
@@ -1844,31 +2392,124 @@ export default function RealmAtlas() {
             }}
           >
             <span style={{ fontSize: 11.5, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "#E2E8F0" }}>
-              Cartography &amp; Lore
+              {infoKind === "layer" ? "Layer Guide" : "Landmark Guide"} · {tourIndex + 1}/{tourTotal}
             </span>
+            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+              <button
+                type="button"
+                onClick={shareView}
+                aria-label="Share this view"
+                style={{
+                  border: "1px solid rgba(253, 230, 138, 0.45)",
+                  background: "rgba(253, 230, 138, 0.12)",
+                  color: "#FEF3C7",
+                  borderRadius: 999,
+                  padding: "4px 9px",
+                  fontSize: 11,
+                  fontWeight: 700,
+                  cursor: "pointer",
+                }}
+              >
+                {shareStatus || "Share View"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setRightOpen(false)}
+                aria-label="Close info"
+                style={{
+                  border: "1px solid rgba(148, 163, 184, 0.3)",
+                  background: "rgba(30, 41, 59, 0.7)",
+                  color: "#FFFFFF",
+                  borderRadius: 999,
+                  width: 30,
+                  height: 30,
+                  fontSize: 18,
+                  lineHeight: "26px",
+                  fontWeight: 700,
+                  cursor: "pointer",
+                  padding: 0,
+                }}
+              >
+                ×
+              </button>
+            </div>
+          </div>
+
+          {/* Guided tour navigation */}
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              padding: "6px 10px",
+              borderBottom: "1px solid rgba(148, 163, 184, 0.12)",
+              flexShrink: 0,
+            }}
+          >
             <button
               type="button"
-              onClick={() => setRightOpen(false)}
-              aria-label="Close info"
+              onClick={() => stepTour(-1)}
               style={{
-                border: "1px solid rgba(148, 163, 184, 0.3)",
-                background: "rgba(30, 41, 59, 0.7)",
+                flex: 1,
+                border: "1px solid rgba(192, 132, 252, 0.5)",
+                background: "rgba(139, 92, 246, 0.18)",
                 color: "#FFFFFF",
                 borderRadius: 999,
-                width: 28,
-                height: 28,
-                fontSize: 18,
-                lineHeight: "24px",
+                padding: "6px 10px",
+                fontSize: 12,
                 fontWeight: 700,
                 cursor: "pointer",
-                padding: 0,
               }}
             >
-              ×
+              ← Prev
+            </button>
+            <div style={{ display: "flex", gap: 3, flexShrink: 0 }}>
+              {([
+                { kind: "landmark" as InfoKind, label: "Landmarks" },
+                { kind: "layer" as InfoKind, label: "Layers" },
+              ]).map((t) => (
+                <button
+                  key={t.kind}
+                  type="button"
+                  onClick={() => {
+                    if (t.kind === "layer") openLayerInfo(infoKind === "layer" ? selectedLayerId : selectedLore.layerId);
+                    else openLandmarkInfo(selectedLoreId);
+                  }}
+                  style={{
+                    border: infoKind === t.kind ? "1px solid rgba(253, 230, 138, 0.6)" : "1px solid rgba(148, 163, 184, 0.2)",
+                    background: infoKind === t.kind ? "rgba(253, 230, 138, 0.14)" : "transparent",
+                    color: infoKind === t.kind ? "#FEF3C7" : textMuted,
+                    borderRadius: 999,
+                    padding: "4px 8px",
+                    fontSize: 10.5,
+                    fontWeight: 600,
+                    cursor: "pointer",
+                  }}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={() => stepTour(1)}
+              style={{
+                flex: 1,
+                border: "1px solid rgba(192, 132, 252, 0.5)",
+                background: "rgba(139, 92, 246, 0.18)",
+                color: "#FFFFFF",
+                borderRadius: 999,
+                padding: "6px 10px",
+                fontSize: 12,
+                fontWeight: 700,
+                cursor: "pointer",
+              }}
+            >
+              Next →
             </button>
           </div>
 
-          <div style={{ padding: "10px 12px 12px", overflowY: "auto", display: "flex", flexDirection: "column", gap: 11 }}>
+          <div style={{ padding: "10px 12px 12px", overflowY: "auto", WebkitOverflowScrolling: "touch", display: "flex", flexDirection: "column", gap: 11 }}>
             <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
               <div
                 style={{
@@ -1879,7 +2520,7 @@ export default function RealmAtlas() {
                   fontWeight: 700,
                   fontFamily: theme.font.mono,
                   letterSpacing: "0.06em",
-                  color: selectedLore.accentColor,
+                  color: infoKind === "layer" ? selectedLayerMeta.color : selectedLore.accentColor,
                 }}
               >
                 <span
@@ -1887,17 +2528,142 @@ export default function RealmAtlas() {
                     width: 7,
                     height: 7,
                     borderRadius: 999,
-                    background: selectedLore.accentColor,
-                    boxShadow: "0 0 8px " + selectedLore.accentColor,
+                    background: infoKind === "layer" ? selectedLayerMeta.color : selectedLore.accentColor,
+                    boxShadow: "0 0 8px " + (infoKind === "layer" ? selectedLayerMeta.color : selectedLore.accentColor),
                   }}
                 />
-                {selectedLore.stageBadge}
+                {infoKind === "layer" ? "LAYER · " + selectedLayerMeta.shortStage.toUpperCase() : selectedLore.stageBadge}
               </div>
-              <div style={{ fontSize: 17, fontWeight: 700, lineHeight: 1.25 }}>{selectedLore.title}</div>
+              <div style={{ fontSize: 17, fontWeight: 700, lineHeight: 1.25 }}>
+                {infoKind === "layer" ? selectedLayerMeta.label : selectedLore.title}
+              </div>
               <div style={{ fontSize: 11, color: textMuted, fontFamily: theme.font.mono }}>
-                {selectedLore.altitudeLabel}
+                {activeDetail ? activeDetail.depthZone : selectedLore.altitudeLabel}
               </div>
             </div>
+
+            {activeDetail && (
+              <>
+                <div>
+                  <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "#94A3B8", marginBottom: 4 }}>
+                    What People Report
+                  </div>
+                  <div style={{ fontSize: 12.4, lineHeight: 1.52, color: "rgba(226, 232, 240, 0.92)" }}>
+                    {activeDetail.whatPeopleReport}
+                  </div>
+                </div>
+
+                <div>
+                  <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "#94A3B8", marginBottom: 5 }}>
+                    Visual &amp; Sensory Motifs
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+                    {activeDetail.motifs.map((m) => (
+                      <span
+                        key={m}
+                        style={{
+                          border: "1px solid " + (infoKind === "layer" ? selectedLayerMeta.color : selectedLore.accentColor) + "66",
+                          background: "rgba(15, 23, 42, 0.6)",
+                          color: "#E2E8F0",
+                          borderRadius: 999,
+                          padding: "3px 8px",
+                          fontSize: 10.8,
+                          fontWeight: 600,
+                        }}
+                      >
+                        {m}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "#94A3B8", marginBottom: 5 }}>
+                    Research &amp; Cartography References
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {activeDetail.references.map((ref) => (
+                      <div
+                        key={ref.source}
+                        style={{
+                          fontSize: 11.4,
+                          lineHeight: 1.42,
+                          color: textMuted,
+                          paddingLeft: 9,
+                          borderLeft: "2px solid " + (infoKind === "layer" ? selectedLayerMeta.color : selectedLore.accentColor),
+                        }}
+                      >
+                        <span style={{ color: "#E2E8F0", fontWeight: 600 }}>{ref.source}</span>
+                        {" — "}
+                        {ref.note}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div
+                  style={{
+                    padding: "9px 11px",
+                    borderRadius: 10,
+                    background: "rgba(15, 23, 42, 0.62)",
+                    border: "1px solid rgba(148, 163, 184, 0.16)",
+                  }}
+                >
+                  <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "#94A3B8", marginBottom: 4 }}>
+                    Dream &amp; Astral Overlap
+                  </div>
+                  <div style={{ fontSize: 12, lineHeight: 1.48, color: "#E2E8F0" }}>{activeDetail.dreamOverlap}</div>
+                  <div style={{ marginTop: 5, fontSize: 10.8, color: "#C4B5FD", fontFamily: theme.font.mono }}>
+                    {activeDetail.depthZone}
+                  </div>
+                </div>
+              </>
+            )}
+
+            {infoKind === "landmark" && (
+              <div
+                style={{
+                  padding: "9px 11px",
+                  borderRadius: 10,
+                  background: "rgba(15, 23, 42, 0.62)",
+                  border: "1px solid rgba(148, 163, 184, 0.16)",
+                }}
+              >
+                <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "#94A3B8", marginBottom: 4 }}>
+                  Geometric Signature
+                </div>
+                <div style={{ fontSize: 12, lineHeight: 1.45, color: "#E2E8F0" }}>{selectedLore.geometricSignature}</div>
+              </div>
+            )}
+
+            {infoKind === "layer" && (
+              <div>
+                <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "#94A3B8", marginBottom: 6 }}>
+                  Landmarks in This Layer
+                </div>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+                  {LORE_ENTRIES.filter((e) => e.layerId === selectedLayerId).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => openLandmarkInfo(item.id)}
+                      style={{
+                        border: "1px solid " + item.accentColor + "88",
+                        background: "rgba(15, 23, 42, 0.55)",
+                        color: "#FFFFFF",
+                        borderRadius: 999,
+                        padding: "4px 9px",
+                        fontSize: 10.8,
+                        fontWeight: 600,
+                        cursor: "pointer",
+                      }}
+                    >
+                      {item.title.replace("Entity Zone: ", "")} ▸
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
               <button
@@ -1912,7 +2678,6 @@ export default function RealmAtlas() {
                   fontSize: 11.5,
                   fontWeight: 700,
                   cursor: "pointer",
-                  boxShadow: "0 0 18px rgba(245, 158, 11, 0.18)",
                 }}
               >
                 Breakthrough Pulse{pulseCount > 0 ? " ✦" : ""}
@@ -1929,104 +2694,41 @@ export default function RealmAtlas() {
                   fontSize: 11.5,
                   fontWeight: 700,
                   cursor: "pointer",
-                  boxShadow: "0 0 18px rgba(56, 189, 248, 0.16)",
                 }}
               >
                 Trace Silver Cord{cordTraceCount > 0 ? " ✦" : ""}
               </button>
             </div>
 
-            <div
+            <a
+              href={sightingIssueUrl(sightingSubject, sightingLayerLabel)}
+              target="_blank"
+              rel="noopener noreferrer"
               style={{
-                padding: "9px 11px",
+                display: "block",
+                textAlign: "center",
+                textDecoration: "none",
+                border: "1px solid rgba(52, 211, 153, 0.55)",
+                background: "rgba(6, 95, 70, 0.32)",
+                color: "#D1FAE5",
                 borderRadius: 10,
-                background: "rgba(15, 23, 42, 0.62)",
-                border: "1px solid rgba(148, 163, 184, 0.16)",
+                padding: "9px 10px",
+                fontSize: 12,
+                fontWeight: 700,
               }}
             >
-              <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "#94A3B8", marginBottom: 4 }}>
-                Geometric Signature
-              </div>
-              <div style={{ fontSize: 12, lineHeight: 1.45, color: "#E2E8F0" }}>
-                {selectedLore.geometricSignature}
-              </div>
-            </div>
-
-            <div>
-              <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "#94A3B8", marginBottom: 4 }}>
-                Experiential Phenomenology
-              </div>
-              <div style={{ fontSize: 12.2, lineHeight: 1.52, color: "rgba(226, 232, 240, 0.9)" }}>
-                {selectedLore.phenomenology}
-              </div>
-            </div>
-
-            <div>
-              <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "#94A3B8", marginBottom: 5 }}>
-                Cartography &amp; Research Sources
-              </div>
-              <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-                {selectedLore.references.map((ref) => (
-                  <div
-                    key={ref}
-                    style={{
-                      fontSize: 11.2,
-                      lineHeight: 1.4,
-                      color: textMuted,
-                      paddingLeft: 9,
-                      borderLeft: "2px solid " + selectedLore.accentColor,
-                    }}
-                  >
-                    {ref}
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div style={{ borderTop: "1px solid rgba(148, 163, 184, 0.15)", paddingTop: 9 }}>
-              <div style={{ fontSize: 10, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "#94A3B8", marginBottom: 6 }}>
-                Jump to Landmark
-              </div>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
-                {LORE_ENTRIES.map((item) => {
-                  const active = item.id === selectedLore.id;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => {
-                        setSelectedLoreId(item.id);
-                        camRef.current.goalTargetY = clamp(item.focusY * 0.45, -75, 105);
-                      }}
-                      style={{
-                        border: active
-                          ? "1px solid " + item.accentColor
-                          : "1px solid rgba(148, 163, 184, 0.2)",
-                        background: active ? "rgba(139, 92, 246, 0.24)" : "rgba(15, 23, 42, 0.55)",
-                        color: active ? "#FFFFFF" : textMuted,
-                        borderRadius: 999,
-                        padding: "3px 9px",
-                        fontSize: 10.5,
-                        fontWeight: 600,
-                        cursor: "pointer",
-                      }}
-                    >
-                      {item.title.replace("Entity Zone: ", "").replace(" (Monroe Focus 10–27)", "")}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+              Submit Sighting ↗
+            </a>
 
             <div style={{ fontSize: 10, color: "rgba(148, 163, 184, 0.62)", lineHeight: 1.4 }}>
-              Note: Experiential cartography &amp; phenomenology map compiled from consciousness research literature for educational and creative exploration.
+              Note: Creative cartography &amp; community research compiled from consciousness research literature for educational and creative exploration.
             </div>
           </div>
         </div>
       )}
 
       {/* Tiny landmark pill after tapping a 3D pin */}
-      {!filmMode && pinPill && !rightOpen && !leftOpen && (
+      {!filmMode && pinPill && !rightOpen && !leftOpen && !dreamsOpen && !resonanceOpen && (
         <div
           style={{
             position: "absolute",
@@ -2053,7 +2755,12 @@ export default function RealmAtlas() {
               flexShrink: 0,
             }}
           />
-          <span
+          <button
+            type="button"
+            onClick={() => {
+              if (infoKind === "layer") openLayerInfo(selectedLayerId);
+              else openLandmarkInfo(selectedLoreId);
+            }}
             style={{
               fontSize: 12,
               fontWeight: 600,
@@ -2061,16 +2768,20 @@ export default function RealmAtlas() {
               overflow: "hidden",
               textOverflow: "ellipsis",
               minWidth: 0,
+              background: "transparent",
+              border: "none",
+              color: textMain,
+              padding: "4px 0",
+              cursor: "pointer",
             }}
           >
-            {selectedLore.title}
-          </span>
+            {infoKind === "layer" ? selectedLayerMeta.label : selectedLore.title}
+          </button>
           <button
             type="button"
             onClick={() => {
-              setRightOpen(true);
-              setLeftOpen(false);
-              setPinPill(false);
+              if (infoKind === "layer") openLayerInfo(selectedLayerId);
+              else openLandmarkInfo(selectedLoreId);
             }}
             style={{
               flexShrink: 0,
@@ -2078,13 +2789,14 @@ export default function RealmAtlas() {
               background: "rgba(139, 92, 246, 0.3)",
               color: "#FFFFFF",
               borderRadius: 999,
-              padding: "4px 10px",
+              padding: "5px 10px",
               fontSize: 11.5,
               fontWeight: 700,
               cursor: "pointer",
+              whiteSpace: "nowrap",
             }}
           >
-            Details
+            Tap for full details ▸
           </button>
           <button
             type="button"
@@ -2106,28 +2818,564 @@ export default function RealmAtlas() {
         </div>
       )}
 
+      {/* DREAMS DRAWER: personal dream & places-visited pins */}
+      {!filmMode && dreamsOpen && (
+        <div
+          style={{
+            position: "absolute",
+            ...(narrow
+              ? { left: 8, right: 8, bottom: 50, maxHeight: "48vh" }
+              : { top: 50, right: 10, width: 320, maxHeight: "calc(100% - 112px)" }),
+            display: "flex",
+            flexDirection: "column",
+            ...glassStyle,
+            overflow: "hidden",
+            zIndex: 5,
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              padding: "7px 10px",
+              borderBottom: "1px solid rgba(148, 163, 184, 0.16)",
+              gap: 8,
+              flexShrink: 0,
+            }}
+          >
+            <span style={{ fontSize: 11.5, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "#FEF3C7" }}>
+              ✦ My Dream Pins · {dreams.length}
+            </span>
+            <button
+              type="button"
+              onClick={() => setDreamsOpen(false)}
+              aria-label="Close dreams"
+              style={{
+                border: "1px solid rgba(148, 163, 184, 0.3)",
+                background: "rgba(30, 41, 59, 0.7)",
+                color: "#FFFFFF",
+                borderRadius: 999,
+                width: 30,
+                height: 30,
+                fontSize: 18,
+                lineHeight: "26px",
+                fontWeight: 700,
+                cursor: "pointer",
+                padding: 0,
+              }}
+            >
+              ×
+            </button>
+          </div>
+
+          <div style={{ padding: "10px 12px 12px", overflowY: "auto", WebkitOverflowScrolling: "touch", display: "flex", flexDirection: "column", gap: 10 }}>
+            {!dreamFormOpen && (
+              <button
+                type="button"
+                onClick={() => {
+                  resetDreamForm();
+                  setDreamFormOpen(true);
+                }}
+                style={{
+                  border: "1px solid rgba(251, 191, 36, 0.65)",
+                  background: "linear-gradient(135deg, rgba(245, 158, 11, 0.28), rgba(251, 191, 36, 0.16))",
+                  color: "#FEF3C7",
+                  borderRadius: 10,
+                  padding: "9px 10px",
+                  fontSize: 12.5,
+                  fontWeight: 700,
+                  cursor: "pointer",
+                }}
+              >
+                + Log a Dream
+              </button>
+            )}
+
+            {dreamFormOpen && (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 7,
+                  padding: "9px 10px",
+                  borderRadius: 10,
+                  background: "rgba(15, 23, 42, 0.62)",
+                  border: "1px solid rgba(251, 191, 36, 0.3)",
+                }}
+              >
+                <div style={{ fontSize: 11, fontWeight: 700, color: "#FDE68A", letterSpacing: "0.06em", textTransform: "uppercase" }}>
+                  {editingDreamId ? "Edit dream pin" : "New dream pin"}
+                </div>
+                <input
+                  type="text"
+                  value={formTitle}
+                  onChange={(e: ChangeEvent<HTMLInputElement>) => setFormTitle(e.target.value)}
+                  placeholder="Title (e.g. Glass staircase over the ocean)"
+                  aria-label="Dream title"
+                  style={inputStyle}
+                />
+                <select
+                  value={formLayer}
+                  onChange={(e: ChangeEvent<HTMLSelectElement>) => setFormLayer(e.target.value as LayerId)}
+                  aria-label="Layer or depth zone"
+                  style={inputStyle}
+                >
+                  {LAYERS.map((l) => (
+                    <option key={l.id} value={l.id}>
+                      {l.label} · {l.shortStage}
+                    </option>
+                  ))}
+                </select>
+                <textarea
+                  value={formNote}
+                  onChange={(e: ChangeEvent<HTMLTextAreaElement>) => setFormNote(e.target.value)}
+                  placeholder="Short note about what you saw"
+                  aria-label="Dream note"
+                  rows={3}
+                  style={{ ...inputStyle, resize: "vertical", fontFamily: theme.font.family }}
+                />
+                <input
+                  type="date"
+                  value={formDate}
+                  onChange={(e: ChangeEvent<HTMLInputElement>) => setFormDate(e.target.value)}
+                  aria-label="Date"
+                  style={inputStyle}
+                />
+                <input
+                  type="text"
+                  value={formMotifs}
+                  onChange={(e: ChangeEvent<HTMLInputElement>) => setFormMotifs(e.target.value)}
+                  placeholder="Motif tags, comma separated (optional)"
+                  aria-label="Motif tags"
+                  style={inputStyle}
+                />
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                  <button
+                    type="button"
+                    onClick={submitDreamForm}
+                    disabled={!formTitle.trim()}
+                    style={{
+                      border: "1px solid rgba(251, 191, 36, 0.65)",
+                      background: formTitle.trim() ? "rgba(180, 120, 10, 0.45)" : "rgba(30, 41, 59, 0.6)",
+                      color: "#FEF3C7",
+                      borderRadius: 9,
+                      padding: "8px 10px",
+                      fontSize: 12,
+                      fontWeight: 700,
+                      cursor: formTitle.trim() ? "pointer" : "default",
+                    }}
+                  >
+                    {editingDreamId ? "Save Changes" : "Pin to Map"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      resetDreamForm();
+                      setDreamFormOpen(false);
+                    }}
+                    style={{
+                      border: "1px solid rgba(148, 163, 184, 0.3)",
+                      background: "rgba(15, 23, 42, 0.6)",
+                      color: textMuted,
+                      borderRadius: 9,
+                      padding: "8px 10px",
+                      fontSize: 12,
+                      fontWeight: 600,
+                      cursor: "pointer",
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {dreams.length === 0 && !dreamFormOpen && (
+              <div style={{ fontSize: 12, color: textMuted, lineHeight: 1.45 }}>
+                No dream pins yet. Tap “+ Log a Dream” to place your first glowing pin on the map.
+              </div>
+            )}
+
+            {dreams.map((d) => {
+              const meta = LAYERS.find((l) => l.id === d.layerId);
+              const sel = d.id === selectedDreamId;
+              return (
+                <div
+                  key={d.id}
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 5,
+                    padding: "8px 10px",
+                    borderRadius: 10,
+                    background: sel ? "rgba(180, 120, 10, 0.22)" : "rgba(15, 23, 42, 0.5)",
+                    border: sel ? "1px solid rgba(251, 191, 36, 0.6)" : "1px solid rgba(148, 163, 184, 0.14)",
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => openDream(d)}
+                    style={{
+                      background: "transparent",
+                      border: "none",
+                      padding: 0,
+                      textAlign: "left",
+                      color: textMain,
+                      cursor: "pointer",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 3,
+                    }}
+                  >
+                    <span style={{ fontSize: 13, fontWeight: 700 }}>
+                      ✦ {d.title}
+                      {d.sample ? <span style={{ fontSize: 10, color: "#FDE68A", fontWeight: 600 }}> · sample</span> : null}
+                    </span>
+                    <span style={{ fontSize: 10.5, color: meta ? meta.color : textMuted, fontFamily: theme.font.mono }}>
+                      {meta ? meta.label : d.layerId}
+                      {d.date ? " · " + d.date : ""}
+                    </span>
+                    {d.note && <span style={{ fontSize: 11.8, lineHeight: 1.45, color: "rgba(226, 232, 240, 0.88)" }}>{d.note}</span>}
+                  </button>
+                  {d.motifs.length > 0 && (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+                      {d.motifs.map((m) => (
+                        <span
+                          key={m}
+                          style={{
+                            border: "1px solid rgba(251, 191, 36, 0.4)",
+                            borderRadius: 999,
+                            padding: "2px 7px",
+                            fontSize: 10.5,
+                            color: "#FEF3C7",
+                          }}
+                        >
+                          {m}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button
+                      type="button"
+                      onClick={() => openDream(d)}
+                      style={{ ...smallBtn, borderColor: "rgba(251, 191, 36, 0.5)", color: "#FEF3C7" }}
+                    >
+                      Fly to pin
+                    </button>
+                    <button type="button" onClick={() => startEditDream(d)} style={smallBtn}>
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => deleteDream(d.id)}
+                      style={{ ...smallBtn, borderColor: "rgba(248, 113, 113, 0.45)", color: "#FECACA" }}
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+
+            <a
+              href={sightingIssueUrl(
+                selectedDream ? selectedDream.title : "Community dream or realm sighting",
+                selectedDream ? (LAYERS.find((l) => l.id === selectedDream.layerId) || LAYERS[0]).label : ""
+              )}
+              target="_blank"
+              rel="noopener noreferrer"
+              style={{
+                display: "block",
+                textAlign: "center",
+                textDecoration: "none",
+                border: "1px solid rgba(52, 211, 153, 0.55)",
+                background: "rgba(6, 95, 70, 0.32)",
+                color: "#D1FAE5",
+                borderRadius: 10,
+                padding: "9px 10px",
+                fontSize: 12,
+                fontWeight: 700,
+              }}
+            >
+              Submit Sighting to the community map ↗
+            </a>
+            <div style={{ fontSize: 10, color: "rgba(148, 163, 184, 0.62)", lineHeight: 1.4 }}>
+              Your dream pins are saved only in this browser on this device.
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* RESONANCE DRAWER: symbolic birth-chart resonance */}
+      {!filmMode && resonanceOpen && (
+        <div
+          style={{
+            position: "absolute",
+            ...(narrow
+              ? { left: 8, right: 8, bottom: 50, maxHeight: "48vh" }
+              : { top: 50, left: 10, width: 320, maxHeight: "calc(100% - 112px)" }),
+            display: "flex",
+            flexDirection: "column",
+            ...glassStyle,
+            overflow: "hidden",
+            zIndex: 5,
+          }}
+        >
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              padding: "7px 10px",
+              borderBottom: "1px solid rgba(148, 163, 184, 0.16)",
+              gap: 8,
+              flexShrink: 0,
+            }}
+          >
+            <span style={{ fontSize: 11.5, fontWeight: 700, letterSpacing: "0.08em", textTransform: "uppercase", color: "#D1FAE5" }}>
+              ◎ Birth-Chart Resonance
+            </span>
+            <button
+              type="button"
+              onClick={() => setResonanceOpen(false)}
+              aria-label="Close resonance"
+              style={{
+                border: "1px solid rgba(148, 163, 184, 0.3)",
+                background: "rgba(30, 41, 59, 0.7)",
+                color: "#FFFFFF",
+                borderRadius: 999,
+                width: 30,
+                height: 30,
+                fontSize: 18,
+                lineHeight: "26px",
+                fontWeight: 700,
+                cursor: "pointer",
+                padding: 0,
+              }}
+            >
+              ×
+            </button>
+          </div>
+
+          <div style={{ padding: "10px 12px 12px", overflowY: "auto", WebkitOverflowScrolling: "touch", display: "flex", flexDirection: "column", gap: 9 }}>
+            <div style={{ fontSize: 11.8, lineHeight: 1.45, color: "rgba(226, 232, 240, 0.88)" }}>
+              Enter a birth date to see which RealmAtlas layers symbolically echo your chart’s Moon, Neptune, Uranus, Pluto, and Lunar Node themes. For reflection only — not a prediction.
+            </div>
+            <label style={labelStyle}>
+              Birth date
+              <input
+                type="date"
+                value={birthDate}
+                onChange={(e: ChangeEvent<HTMLInputElement>) => setBirthDate(e.target.value)}
+                style={inputStyle}
+              />
+            </label>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 7 }}>
+              <label style={labelStyle}>
+                Birth time (optional)
+                <input
+                  type="time"
+                  value={birthTime}
+                  onChange={(e: ChangeEvent<HTMLInputElement>) => setBirthTime(e.target.value)}
+                  style={inputStyle}
+                />
+              </label>
+              <label style={labelStyle}>
+                UTC offset (hours)
+                <input
+                  type="number"
+                  step={0.5}
+                  min={-12}
+                  max={14}
+                  value={utcOffset}
+                  onChange={(e: ChangeEvent<HTMLInputElement>) => setUtcOffset(e.target.value)}
+                  style={inputStyle}
+                />
+              </label>
+            </div>
+            <label style={labelStyle}>
+              Birth place (quick preset)
+              <select
+                value={placeId}
+                onChange={(e: ChangeEvent<HTMLSelectElement>) => {
+                  setPlaceId(e.target.value);
+                  const pp = PLACE_PRESETS.find((x) => x.id === e.target.value);
+                  if (pp) setUtcOffset(String(pp.utcOffset));
+                }}
+                style={inputStyle}
+              >
+                {PLACE_PRESETS.map((pp) => (
+                  <option key={pp.id} value={pp.id}>
+                    {pp.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <div style={{ fontSize: 10.3, color: "rgba(148, 163, 184, 0.7)", lineHeight: 1.4 }}>
+              Presets use standard time; adjust the UTC offset if daylight saving applied. Without a birth time, positions are calculated for noon and houses are skipped.
+            </div>
+            <button
+              type="button"
+              onClick={runResonance}
+              disabled={!birthDate}
+              style={{
+                border: "1px solid rgba(52, 211, 153, 0.65)",
+                background: birthDate ? "rgba(6, 95, 70, 0.5)" : "rgba(30, 41, 59, 0.6)",
+                color: "#D1FAE5",
+                borderRadius: 10,
+                padding: "9px 10px",
+                fontSize: 12.5,
+                fontWeight: 700,
+                cursor: birthDate ? "pointer" : "default",
+              }}
+            >
+              Find My Resonance Layers
+            </button>
+
+            {resonance && (
+              <>
+                <div
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: 10,
+                    background: "rgba(15, 23, 42, 0.62)",
+                    border: "1px solid rgba(148, 163, 184, 0.16)",
+                    display: "grid",
+                    gridTemplateColumns: "1fr 1fr",
+                    gap: 4,
+                    fontSize: 11,
+                    fontFamily: theme.font.mono,
+                  }}
+                >
+                  {(
+                    [
+                      ["Moon", resonance.chart.moon],
+                      ["Neptune", resonance.chart.neptune],
+                      ["Uranus", resonance.chart.uranus],
+                      ["Pluto", resonance.chart.pluto],
+                      ["North Node", resonance.chart.northNode],
+                    ] as [string, { tropical: number; sidereal: number }][]
+                  ).map(([name, pos]) => (
+                    <div key={name} style={{ color: textMuted }}>
+                      <span style={{ color: "#E2E8F0", fontWeight: 700 }}>{name}</span>
+                      <br />
+                      T {formatSign(pos.tropical)}
+                      <br />
+                      S {formatSign(pos.sidereal)}
+                    </div>
+                  ))}
+                  <div style={{ color: textMuted }}>
+                    <span style={{ color: "#E2E8F0", fontWeight: 700 }}>Houses</span>
+                    <br />
+                    {resonance.chart.ascendant
+                      ? "Asc " + formatSign(resonance.chart.ascendant.tropical)
+                      : "Needs birth time"}
+                    {resonance.chart.moonHouse !== null ? " · Moon H" + resonance.chart.moonHouse : ""}
+                  </div>
+                </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {resonance.layers.map((lr, idx) => {
+                    const meta = LAYERS.find((l) => l.id === lr.layerId) || LAYERS[0];
+                    const max = resonance.layers[0].score || 1;
+                    return (
+                      <button
+                        key={lr.layerId}
+                        type="button"
+                        onClick={() => openLayerInfo(meta.id)}
+                        style={{
+                          textAlign: "left",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 4,
+                          padding: "7px 9px",
+                          borderRadius: 9,
+                          background: idx < 3 ? "rgba(6, 78, 59, 0.32)" : "rgba(15, 23, 42, 0.5)",
+                          border: idx === 0 ? "1px solid rgba(52, 211, 153, 0.75)" : "1px solid rgba(148, 163, 184, 0.14)",
+                          boxShadow: idx === 0 ? "0 0 16px rgba(52, 211, 153, 0.25)" : "none",
+                          color: textMain,
+                          cursor: "pointer",
+                        }}
+                      >
+                        <span style={{ display: "flex", justifyContent: "space-between", gap: 6, fontSize: 12, fontWeight: 700 }}>
+                          <span>
+                            <span style={{ color: meta.color }}>●</span> {meta.label}
+                          </span>
+                          {idx < 3 && (
+                            <span style={{ color: "#A7F3D0", fontSize: 10.5 }}>{idx === 0 ? "◎ Top resonance" : "◎ #" + (idx + 1)}</span>
+                          )}
+                        </span>
+                        <span style={{ display: "block", height: 4, borderRadius: 999, background: "rgba(148, 163, 184, 0.18)" }}>
+                          <span
+                            style={{
+                              display: "block",
+                              height: 4,
+                              borderRadius: 999,
+                              width: Math.round((lr.score / max) * 100) + "%",
+                              background: meta.color,
+                            }}
+                          />
+                        </span>
+                        {idx < 3 && lr.reasons.length > 0 && (
+                          <span style={{ fontSize: 10.6, color: textMuted, lineHeight: 1.4 }}>{lr.reasons.slice(0, 2).join(" · ")}</span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => openLayerInfo(resonance.topLayerId as LayerId)}
+                  style={{
+                    border: "1px solid rgba(52, 211, 153, 0.7)",
+                    background: "rgba(6, 95, 70, 0.5)",
+                    color: "#D1FAE5",
+                    borderRadius: 10,
+                    padding: "9px 10px",
+                    fontSize: 12.5,
+                    fontWeight: 700,
+                    cursor: "pointer",
+                  }}
+                >
+                  Fly to Top Resonance Layer →
+                </button>
+                <div style={{ fontSize: 10, color: "rgba(148, 163, 184, 0.62)", lineHeight: 1.4 }}>
+                  T = Tropical, S = Sidereal (Lahiri). Symbolic reflection only; positions are approximate (within about a degree). Nothing you enter is stored or sent anywhere.
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Creator mark — stays visible in Film Mode so screen recordings carry it */}
       <div
-        aria-label="RealmAtlas, created by Chelsea Ramirez"
+        aria-label="RealmAtlas, Nocturne Interactive, created by Chelsea Ramirez"
         style={{
           position: "absolute",
           left: 10,
           bottom: filmMode ? 10 : 54,
           pointerEvents: "none",
-          zIndex: 6,
+          zIndex: 3,
           padding: "3px 9px",
           borderRadius: 999,
           background: "rgba(7, 10, 24, 0.55)",
           border: "1px solid rgba(253, 230, 138, 0.28)",
           color: "rgba(253, 230, 138, 0.88)",
-          fontSize: 10,
+          fontSize: narrow ? 9 : 10,
           fontWeight: 600,
-          letterSpacing: "0.04em",
+          letterSpacing: "0.03em",
           whiteSpace: "nowrap",
+          maxWidth: "calc(100% - 20px)",
+          overflow: "hidden",
+          textOverflow: "ellipsis",
           textShadow: "0 1px 3px rgba(0, 0, 0, 0.8)",
         }}
       >
-        RealmAtlas · Created by Chelsea Ramirez
+        RealmAtlas · Nocturne Interactive · Created by Chelsea Ramirez
       </div>
 
       {/* BOTTOM STATE / CONSCIOUSNESS DEPTH BAR — single compact row */}
