@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Local env and logs
+*.local
+.env
+.env.*
+logs/
+*.log
+npm-debug.log*
+
+# Editor and OS files
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+*.sw?
+
+# TypeScript build info
+*.tsbuildinfo
+
+# Note: docs/ is intentionally tracked — GitHub Pages serves it from main /docs.
