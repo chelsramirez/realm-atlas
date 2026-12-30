@@ -1,0 +1,21 @@
+{
+  "name": "RealmAtlas — 3D Realm Cartography",
+  "short_name": "RealmAtlas",
+  "description": "Interactive 3D cartography of astral, dream, and non-ordinary realms. Created by Chelsea Ramirez, Nocturne Interactive.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#070914",
+  "theme_color": "#070914",
+  "icons": [
+    {
+      "src": "./favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    },
+    {
+      "src": "./apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    }
+  ]
+}

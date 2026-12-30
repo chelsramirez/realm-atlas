@@ -471,7 +471,7 @@ export default function RealmAtlas() {
   const [resonance, setResonance] = useState<ResonanceResult | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const containerRef = useRef<HTMLDivElement | null>(null);
+  const containerRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -920,11 +920,21 @@ export default function RealmAtlas() {
     resize();
     window.addEventListener("resize", resize);
 
+    let lastDraw = 0;
     const renderFrame = (now: number): void => {
+      if (document.hidden) {
+        lastTs = now;
+        rafId = window.requestAnimationFrame(renderFrame);
+        return;
+      }
+      if (window.innerWidth < 768 && now - lastDraw < 32) {
+        rafId = window.requestAnimationFrame(renderFrame);
+        return;
+      }
+      lastDraw = now;
       const dt = Math.min(0.05, (now - lastTs) / 1000);
       lastTs = now;
 
-      resize();
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const w = canvas.width / dpr;
       const h = canvas.height / dpr;
@@ -1921,12 +1931,12 @@ export default function RealmAtlas() {
   };
 
   return (
-    <div
+    <main
       ref={containerRef}
       style={{
         position: "relative",
         width: "100%",
-        height: "100vh",
+        height: "100dvh",
         minHeight: 360,
         overflow: "hidden",
         background: "#03040A",
@@ -3486,6 +3496,6 @@ export default function RealmAtlas() {
           </div>
         </div>
       )}
-    </div>
+    </main>
   );
 }
