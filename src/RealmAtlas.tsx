@@ -1663,7 +1663,10 @@ export default function RealmAtlas() {
           ctx.font = (isSelected || isHovered ? "600 11.5px " : "500 10.5px ") + theme.font.family;
           const labelText = entry.title.replace("Entity Zone: ", "");
           const textW = ctx.measureText(labelText).width;
-          const lx = pr.x + ringR + 8;
+          const preferredX = pr.x + ringR + 8;
+          const lx = preferredX + textW + 6 > w - 4
+            ? Math.max(10, Math.min(pr.x - ringR - 8 - textW, w - textW - 10))
+            : preferredX;
           const ly = pr.y + 3.5;
 
           ctx.fillStyle = isSelected ? "rgba(15, 18, 42, 0.88)" : "rgba(6, 9, 22, 0.72)";
@@ -1731,7 +1734,10 @@ export default function RealmAtlas() {
           ctx.font = (isSel || isHov ? "600 11px " : "500 10px ") + theme.font.family;
           const label = "✦ " + dream.title;
           const textW = ctx.measureText(label).width;
-          const lx = pr.x + r + 8;
+          const preferredX = pr.x + r + 8;
+          const lx = preferredX + textW + 6 > w - 4
+            ? Math.max(10, Math.min(pr.x - r - 8 - textW, w - textW - 10))
+            : preferredX;
           const ly = pr.y + 3.5;
           ctx.fillStyle = "rgba(40, 26, 6, 0.82)";
           ctx.strokeStyle = "rgba(251, 191, 36, " + (isSel ? 0.95 : 0.55) + ")";
